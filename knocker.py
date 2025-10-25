@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
 """bare_bones_fancy.py - Solves the problem nicely!"""
@@ -7,6 +7,8 @@ import argparse
 import logging
 import sys
 import time
+import threading
+from typing import Optional
 
 import RPi.GPIO as GPIO
 
@@ -20,8 +22,11 @@ MIN_INTERVAL_SECS = 10
 
 POWER_ON_DURATION = 50
 
-DOUBLE_TAP_RANGE_MIN_DURATION = 0.5
-DOUBLE_TAP_RANGE_MAX_DURATION = 10.0
+# Burst/envelope detection thresholds (seconds / edges)
+# Using measured chime activity (~10s), trigger early once we have enough evidence.
+QUIET_GAP_SECS = 0.40          # No edges for this long ends a burst
+MIN_BURST_DURATION_SECS = 1.0  # Sustain at least this long before triggering
+MIN_BURST_EDGES = 150          # And accumulate at least this many edges
 # </Config>
 
 # n.b. GPIO pinout diagram for RPi4 boards:
@@ -54,51 +59,173 @@ def parse_flags(args):
 
     return flags
 
-last_start_ts = 0
-#last_end_ts = 0
-last_press_ts = 0
-press_count = 0
+last_start_ts = 0.0
+trigger_active = False
 
-def my_callback(channel):
-    global last_start_ts, last_press_ts, press_count #, last_end_ts
-#    logger.info('my_callback invoked')
-#
-    if time.time() - last_start_ts < POWER_ON_DURATION + MIN_INTERVAL_SECS:
-        logger.info("It's too soon to run again, sorry charlie!")
-        last_press_ts = time.time()
-        return
-#
-#    duration_since_last_press = time.time() - last_press_ts
-#    if press_count != 0 and duration_since_last_press > DOUBLE_TAP_RANGE_MAX_DURATION:
-#        logger.info('Resetting press coun to 0')
-#        press_count = 0
-#
-#    if duration_since_last_press < DOUBLE_TAP_RANGE_MIN_DURATION:
-#        logger.info('Ignoring faulty press (%ss is suspiciously soon since the last event) press_count=%s', duration_since_last_press, press_count)
-#        return
-#
-#    if duration_since_last_press >= DOUBLE_TAP_RANGE_MIN_DURATION:
-#        press_count += 1
-#        logger.info('Press detected press_count=%s', press_count)
-#        last_press_ts = time.time()
-#
-#    #if duration_since_last_press < DOUBLE_TAP_RANGE_MAX_DURATION:
-#    #    logger.info('Second press detected')
-#    #    return
-#    if press_count == 2:
-    if 1 == 1:
-        logger.info('Triggering because press_count=%s', press_count)
-        #press_count = 0
+# Burst state
+burst_active = False
+burst_start_ts = 0.0
+last_edge_ts = 0.0
+edge_count = 0
+activity_timer: Optional[threading.Timer] = None
 
+state_lock = threading.Lock()
+last_refractory_log_ts = 0.0
+REFRACTORY_LOG_EVERY_SECS = 5.0
+
+
+def _cancel_activity_timer_locked() -> None:
+    global activity_timer
+    if activity_timer is not None:
+        try:
+            activity_timer.cancel()
+        except BaseException:
+            pass
+        activity_timer = None
+
+
+def _start_activity_timer_locked() -> None:
+    global activity_timer
+
+    def _on_burst_end_timer():
+        on_burst_end()
+
+    _cancel_activity_timer_locked()
+    activity_timer = threading.Timer(QUIET_GAP_SECS, _on_burst_end_timer)
+    activity_timer.daemon = True
+    activity_timer.start()
+
+
+def start_trigger_thread():
+    global trigger_active, last_start_ts
+    def _worker():
+        try:
+            logger.info("Doorbell confirmed; activating light-o-rama for %ss", POWER_ON_DURATION)
+            GPIO.output(LIGHTORAMA_PIN, GPIO.LOW)
+            time.sleep(POWER_ON_DURATION)
+        finally:
+            logger.info("Deactivating light-o-rama")
+            GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
+            with state_lock:
+                trigger_active = False
+
+    with state_lock:
+        if trigger_active:
+            return
+        trigger_active = True
         last_start_ts = time.time()
 
-        logger.info("Doorbell press detected, activating light-o-rama for the next %ss", POWER_ON_DURATION)
-        GPIO.output(LIGHTORAMA_PIN, GPIO.LOW)
-        time.sleep(POWER_ON_DURATION)
-        logger.info("Deactivating light-o-rama")
-        GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
+    t = threading.Thread(target=_worker, name="hallowdonna-trigger", daemon=True)
+    t.start()
 
-        #last_end_ts = time.time()
+
+def on_burst_end():
+    global burst_active, burst_start_ts, last_edge_ts, edge_count
+    with state_lock:
+        _cancel_activity_timer_locked()
+        if not burst_active:
+            return
+
+        duration = max(0.0, last_edge_ts - burst_start_ts)
+        count = edge_count
+
+        # Reset burst state
+        burst_active = False
+        burst_start_ts = 0.0
+        last_edge_ts = 0.0
+        edge_count = 0
+
+        now = time.time()
+        within_refractory = (now - last_start_ts) < (POWER_ON_DURATION + MIN_INTERVAL_SECS)
+        if within_refractory or trigger_active:
+            logger.info(
+                "Burst ended (duration=%.2fs, edges=%d) but within refractory; ignoring",
+                duration,
+                count,
+            )
+            return
+
+    # Decide outside lock to avoid holding during logs and thread start
+    should_trigger = (duration >= MIN_BURST_DURATION_SECS) and (count >= MIN_BURST_EDGES)
+
+    if should_trigger:
+        logger.info(
+            "Burst ended: duration=%.2fs, edges=%d -> TRIGGER",
+            duration,
+            count,
+        )
+        start_trigger_thread()
+    else:
+        logger.info(
+            "Burst ended: duration=%.2fs, edges=%d -> ignore (need >= %.2fs and >= %d edges)",
+            duration,
+            count,
+            MIN_BURST_DURATION_SECS,
+            MIN_BURST_EDGES,
+        )
+
+
+def on_edge(channel):
+    global burst_active, burst_start_ts, last_edge_ts, edge_count, last_refractory_log_ts
+
+    now = time.time()
+    with state_lock:
+        # Enforce refractory period and ignore while active
+        within_refractory = (now - last_start_ts) < (POWER_ON_DURATION + MIN_INTERVAL_SECS)
+        if trigger_active or within_refractory:
+            # Throttled info so you know why nothing else logs
+            if (now - last_refractory_log_ts) >= REFRACTORY_LOG_EVERY_SECS:
+                remaining = max(0.0, POWER_ON_DURATION + MIN_INTERVAL_SECS - (now - last_start_ts))
+                state = "active" if trigger_active else "cooldown"
+                logger.info("Ignoring edges during %s; %.1fs remaining", state, remaining)
+                last_refractory_log_ts = now
+            return
+
+        if not burst_active:
+            burst_active = True
+            burst_start_ts = now
+            last_edge_ts = now
+            edge_count = 1
+            _start_activity_timer_locked()
+            logger.info(
+                "Burst started (edge on channel %s); thresholds: quiet_gap=%.2fs min_duration=%.2fs min_edges=%d",
+                channel,
+                QUIET_GAP_SECS,
+                MIN_BURST_DURATION_SECS,
+                MIN_BURST_EDGES,
+            )
+        else:
+            last_edge_ts = now
+            edge_count += 1
+            _start_activity_timer_locked()
+
+            # If evidence threshold reached, trigger immediately (don't wait for burst end)
+            duration = max(0.0, last_edge_ts - burst_start_ts)
+            reached = (duration >= MIN_BURST_DURATION_SECS) and (edge_count >= MIN_BURST_EDGES)
+            if reached:
+                # Snapshot for decision and log
+                count = edge_count
+                _cancel_activity_timer_locked()
+                # Reset burst state before releasing lock
+                burst_active = False
+                burst_start_ts = 0.0
+                last_edge_ts = 0.0
+                edge_count = 0
+
+                within_refractory = (now - last_start_ts) < (POWER_ON_DURATION + MIN_INTERVAL_SECS)
+
+                should_trigger_now = (not trigger_active) and (not within_refractory)
+            else:
+                should_trigger_now = False
+
+    # Start trigger outside the lock to avoid re-entrancy
+    if 'should_trigger_now' in locals() and should_trigger_now:
+        logger.info(
+            "Burst threshold reached early: duration=%.2fs, edges=%d -> TRIGGER",
+            duration,
+            count,
+        )
+        start_trigger_thread()
 
 def main(args):
     flags = parse_flags(args)
@@ -114,7 +241,16 @@ def main(args):
         GPIO.setup(DOORBELL_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
 
         GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
-        GPIO.add_event_detect(DOORBELL_PIN, GPIO.RISING, callback=my_callback, bouncetime = 20)
+
+        # Listen for both edges; no RPi.GPIO debounce (we implement our own burst filter)
+        GPIO.add_event_detect(DOORBELL_PIN, GPIO.BOTH, callback=on_edge)
+
+        logger.info(
+            "Listening on GPIO %s (BOTH edges, no debounce), controlling GPIO %s; refractory=%ss",
+            DOORBELL_PIN,
+            LIGHTORAMA_PIN,
+            POWER_ON_DURATION + MIN_INTERVAL_SECS,
+        )
 
         while True:
             time.sleep(60)
@@ -122,7 +258,11 @@ def main(args):
         logging.exception('Caught exception in main')
         return 1
     finally:
-        GPIO.cleanup()
+        try:
+            with state_lock:
+                _cancel_activity_timer_locked()
+        finally:
+            GPIO.cleanup()
     return 0
 
 if __name__ == '__main__':
