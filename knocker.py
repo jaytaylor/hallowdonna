@@ -75,6 +75,26 @@ last_refractory_log_ts = 0.0
 REFRACTORY_LOG_EVERY_SECS = 5.0
 
 
+def _now() -> float:
+    return time.time()
+
+
+def _active_remaining(now_ts: float) -> float:
+    return max(0.0, (last_start_ts + POWER_ON_DURATION) - now_ts)
+
+
+def _is_active(now_ts: float) -> bool:
+    return _active_remaining(now_ts) > 0.0
+
+
+def _cooldown_remaining(now_ts: float) -> float:
+    return max(0.0, MIN_INTERVAL_SECS - (now_ts - last_end_ts))
+
+
+def _in_cooldown(now_ts: float) -> bool:
+    return _cooldown_remaining(now_ts) > 0.0
+
+
 def _cancel_activity_timer_locked() -> None:
     global activity_timer
     if activity_timer is not None:
@@ -117,10 +137,13 @@ def start_trigger_thread():
                     last_end_ts = time.time()
 
     with state_lock:
-        if trigger_active:
+        now = _now()
+        # Guard with time-based checks to avoid relying solely on the flag
+        if _is_active(now) or _in_cooldown(now):
             return
+        # Mark active window start
         trigger_active = True
-        last_start_ts = time.time()
+        last_start_ts = now
 
     t = threading.Thread(target=_worker, name="hallowdonna-trigger", daemon=True)
     t.start()
@@ -142,9 +165,9 @@ def on_burst_end():
         last_edge_ts = 0.0
         edge_count = 0
 
-        now = time.time()
-        in_cooldown = (now - last_end_ts) < MIN_INTERVAL_SECS
-        if in_cooldown or trigger_active:
+        now = _now()
+        in_cooldown = _in_cooldown(now)
+        if in_cooldown or _is_active(now):
             logger.info(
                 "Burst ended (duration=%.2fs, edges=%d) but within cooldown/active; ignoring",
                 duration,
@@ -175,24 +198,29 @@ def on_burst_end():
 def on_edge(channel):
     global burst_active, burst_start_ts, last_edge_ts, edge_count, last_refractory_log_ts
 
-    now = time.time()
+    now = _now()
     with state_lock:
+        # Force-clear active flag if time has elapsed (deadman cleanup)
+        if trigger_active and not _is_active(now):
+            trigger_active = False
+            if last_end_ts == 0.0:
+                # Best-effort end timestamp if worker didn't stamp it
+                # (e.g., heavy edge activity starving the worker thread)
+                pass
+
         # Enforce refractory period and ignore while active
-        if trigger_active:
+        if _is_active(now):
             if (now - last_refractory_log_ts) >= REFRACTORY_LOG_EVERY_SECS:
-                remaining = max(0.0, (last_start_ts + POWER_ON_DURATION) - now)
-                state = "active"
-                logger.info("Ignoring edges during %s; %.1fs remaining", state, remaining)
+                remaining = _active_remaining(now)
+                logger.info("Ignoring edges during active; %.1fs remaining", remaining)
                 last_refractory_log_ts = now
             return
 
-        in_cooldown = (now - last_end_ts) < MIN_INTERVAL_SECS
-        if in_cooldown:
+        if _in_cooldown(now):
             # Throttled info so you know why nothing else logs
             if (now - last_refractory_log_ts) >= REFRACTORY_LOG_EVERY_SECS:
-                remaining = max(0.0, MIN_INTERVAL_SECS - (now - last_end_ts))
-                state = "cooldown"
-                logger.info("Ignoring edges during %s; %.1fs remaining", state, remaining)
+                remaining = _cooldown_remaining(now)
+                logger.info("Ignoring edges during cooldown; %.1fs remaining", remaining)
                 last_refractory_log_ts = now
             return
 
@@ -227,9 +255,7 @@ def on_edge(channel):
                 last_edge_ts = 0.0
                 edge_count = 0
 
-                in_cooldown = (now - last_end_ts) < MIN_INTERVAL_SECS
-
-                should_trigger_now = (not trigger_active) and (not in_cooldown)
+                should_trigger_now = (not _is_active(now)) and (not _in_cooldown(now))
             else:
                 should_trigger_now = False
 
