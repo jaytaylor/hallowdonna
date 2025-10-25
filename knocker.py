@@ -40,6 +40,11 @@ LIGHTORAMA_PIN = 17
 
 DOORBELL_PIN = 26
 
+# Derived at runtime after GPIO setup
+IDLE_LEVEL = None  # type: ignore
+PRESSED_LEVEL = GPIO.LOW  # default assumption; updated in main()
+last_level = None  # last observed level
+
 def parse_flags(args):
     """
     Parse command-line arguments.
@@ -66,28 +71,57 @@ def parse_flags(args):
 last_start_ts = 0
 # Timestamp when the button press started (GPIO level LOW with PUD_UP)
 press_start_ts = None
+# Whether current press already triggered (prevents double-trigger)
+press_triggered = False
+# Timer to confirm long hold even if release edge isn't delivered
+confirm_timer = None
 
 def my_callback(channel):
-    global last_start_ts, press_start_ts
+    global last_start_ts, press_start_ts, press_triggered, confirm_timer, last_level
 
     now = time.time()
 
-    # Lockout window: ignore any activity while active or within cooldown
-    if now - last_start_ts < POWER_ON_DURATION + MIN_INTERVAL_SECS:
-        logger.info("Ignoring activity; in lockout window")
-        return
-
-    # Read current level to determine edge meaning with PUD_UP
-    # With internal pull-up: LOW=pressed (closed), HIGH=released (open)
+    # Read current level and compare against derived pressed/idle levels
     level = GPIO.input(DOORBELL_PIN)
 
-    if level == GPIO.LOW:
+    if level == PRESSED_LEVEL:
         # Press started
         press_start_ts = now
-        logger.debug('Press started (GPIO LOW)')
+        # reset trigger flag and arm confirmation timer (no blocking)
+        press_triggered = False
+        # Cancel any previous timer
+        try:
+            if confirm_timer is not None:
+                confirm_timer.cancel()
+        except Exception:
+            pass
+
+        def _confirm_and_maybe_trigger(start_ts):
+            try:
+                # If press changed or released, skip
+                if press_start_ts is None or abs(press_start_ts - start_ts) > 0.5:
+                    return
+                # Still pressed?
+                if GPIO.input(DOORBELL_PIN) != PRESSED_LEVEL:
+                    return
+                # Respect lockout here; do not block release handling
+                now2 = time.time()
+                if now2 - last_start_ts < POWER_ON_DURATION + MIN_INTERVAL_SECS:
+                    logger.info("Ignoring confirmed hold; in lockout window")
+                    return
+                if not press_triggered:
+                    _trigger_activation(held_duration=now2 - start_ts, min_only=True)
+            except Exception:
+                logger.exception('Error in confirmation timer')
+
+        confirm_timer = threading.Timer(MIN_PRESS_DURATION_SECS, _confirm_and_maybe_trigger, args=(now,))
+        confirm_timer.daemon = True
+        confirm_timer.start()
+        last_level = level
+        logger.info('Press started')
         return
 
-    # level == GPIO.HIGH: release edge
+    # Release edge
     if press_start_ts is None:
         # No recorded press start; ignore spurious release
         return
@@ -95,20 +129,58 @@ def my_callback(channel):
     held = now - press_start_ts
     press_start_ts = None
     logger.info('Press held for %.2fs', held)
+    # Cancel confirm timer if still pending
+    try:
+        if confirm_timer is not None:
+            confirm_timer.cancel()
+    except Exception:
+        pass
+    confirm_timer = None
+    last_level = level
 
     if held < MIN_PRESS_DURATION_SECS:
         logger.info('Ignoring short press (< %.2fs)', MIN_PRESS_DURATION_SECS)
         return
 
-    # Passed duration check; trigger in background to avoid blocking callback
+    # If confirmation path already triggered, don't double-trigger here
+    if press_triggered:
+        return
+
+    _trigger_activation(held_duration=held, min_only=False)
+
+def _trigger_activation(held_duration, min_only):
+    """Trigger activation in background and set lockout/flags.
+
+    held_duration: exact or lower-bound duration in seconds
+    min_only: if True, log as a lower-bound (>= MIN_PRESS_DURATION_SECS)
+    """
+    global last_start_ts, press_triggered
+
+    now = time.time()
+    if now - last_start_ts < POWER_ON_DURATION + MIN_INTERVAL_SECS:
+        logger.info("Ignoring trigger; in lockout window")
+        return
+
+    press_triggered = True
     last_start_ts = now
 
     def activate():
-        logger.info("Activating light-o-rama for %ss", POWER_ON_DURATION)
+        if min_only:
+            logger.info(
+                "Activating light-o-rama for %ss (press held >= %.2fs)",
+                POWER_ON_DURATION,
+                MIN_PRESS_DURATION_SECS,
+            )
+        else:
+            logger.info(
+                "Activating light-o-rama for %ss (press held %.2fs)",
+                POWER_ON_DURATION,
+                held_duration,
+            )
         GPIO.output(LIGHTORAMA_PIN, GPIO.LOW)
         time.sleep(POWER_ON_DURATION)
         GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
-        logger.info("Deactivated light-o-rama")
+        logger.info("Deactivated light-o-rama after %ss", POWER_ON_DURATION)
 
     threading.Thread(target=activate, daemon=True).start()
 
@@ -124,6 +196,17 @@ def main(args):
         GPIO.setup(LIGHTORAMA_PIN, GPIO.OUT)
 
         GPIO.setup(DOORBELL_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+
+        # Derive which level means "pressed" based on current idle reading
+        global IDLE_LEVEL, PRESSED_LEVEL, last_level
+        IDLE_LEVEL = GPIO.input(DOORBELL_PIN)
+        PRESSED_LEVEL = GPIO.LOW if IDLE_LEVEL == GPIO.HIGH else GPIO.HIGH
+        last_level = IDLE_LEVEL
+        logger.info(
+            'Configured pressed-level as %s (idle=%s)',
+            'LOW' if PRESSED_LEVEL == GPIO.LOW else 'HIGH',
+            'LOW' if IDLE_LEVEL == GPIO.LOW else 'HIGH',
+        )
 
         GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
         # Use BOTH edges to measure press duration; stronger debounce for mechanical switch

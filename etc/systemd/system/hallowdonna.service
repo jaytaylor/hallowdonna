@@ -5,11 +5,11 @@ Description=Hallowdonna doorbell trigger
 
 [Service]
 #Type=simple
-#User=pi
-#Group=pi
+User=pi
+Group=gpio
 #WorkingDirectory=/home/pi
 #ExecStart=/home/pi/hallowdonna/knocker.py
-ExecStart=/usr/bin/knocker.py
+ExecStart=/usr/bin/env python3 /usr/bin/knocker.py
 TimeoutStopSec=5
 #KillMode=control-group
 KillMode=process

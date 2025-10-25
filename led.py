@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 
 #import signal
 import sys
@@ -98,4 +98,3 @@ try:
         #time.sleep(1)
 finally:
     GPIO.cleanup()
-
