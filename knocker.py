@@ -1,10 +1,15 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""bare_bones_fancy.py - Solves the problem nicely!"""
+"""Hallowdonna doorbell trigger.
+
+Activate the Light-o-rama relay only when the doorbell circuit
+is held closed for a minimum duration.
+"""
 
 import argparse
 import logging
+import threading
 import sys
 import time
 
@@ -22,6 +27,10 @@ POWER_ON_DURATION = 50
 
 DOUBLE_TAP_RANGE_MIN_DURATION = 0.5
 DOUBLE_TAP_RANGE_MAX_DURATION = 10.0
+
+# Minimum time the doorbell circuit must be closed (pressed)
+# before activating the relay.
+MIN_PRESS_DURATION_SECS = 1.0
 # </Config>
 
 # n.b. GPIO pinout diagram for RPi4 boards:
@@ -55,50 +64,53 @@ def parse_flags(args):
     return flags
 
 last_start_ts = 0
-#last_end_ts = 0
-last_press_ts = 0
-press_count = 0
+# Timestamp when the button press started (GPIO level LOW with PUD_UP)
+press_start_ts = None
 
 def my_callback(channel):
-    global last_start_ts, last_press_ts, press_count #, last_end_ts
-#    logger.info('my_callback invoked')
-#
-    if time.time() - last_start_ts < POWER_ON_DURATION + MIN_INTERVAL_SECS:
-        logger.info("It's too soon to run again, sorry charlie!")
-        last_press_ts = time.time()
+    global last_start_ts, press_start_ts
+
+    now = time.time()
+
+    # Lockout window: ignore any activity while active or within cooldown
+    if now - last_start_ts < POWER_ON_DURATION + MIN_INTERVAL_SECS:
+        logger.info("Ignoring activity; in lockout window")
         return
-#
-#    duration_since_last_press = time.time() - last_press_ts
-#    if press_count != 0 and duration_since_last_press > DOUBLE_TAP_RANGE_MAX_DURATION:
-#        logger.info('Resetting press coun to 0')
-#        press_count = 0
-#
-#    if duration_since_last_press < DOUBLE_TAP_RANGE_MIN_DURATION:
-#        logger.info('Ignoring faulty press (%ss is suspiciously soon since the last event) press_count=%s', duration_since_last_press, press_count)
-#        return
-#
-#    if duration_since_last_press >= DOUBLE_TAP_RANGE_MIN_DURATION:
-#        press_count += 1
-#        logger.info('Press detected press_count=%s', press_count)
-#        last_press_ts = time.time()
-#
-#    #if duration_since_last_press < DOUBLE_TAP_RANGE_MAX_DURATION:
-#    #    logger.info('Second press detected')
-#    #    return
-#    if press_count == 2:
-    if 1 == 1:
-        logger.info('Triggering because press_count=%s', press_count)
-        #press_count = 0
 
-        last_start_ts = time.time()
+    # Read current level to determine edge meaning with PUD_UP
+    # With internal pull-up: LOW=pressed (closed), HIGH=released (open)
+    level = GPIO.input(DOORBELL_PIN)
 
-        logger.info("Doorbell press detected, activating light-o-rama for the next %ss", POWER_ON_DURATION)
+    if level == GPIO.LOW:
+        # Press started
+        press_start_ts = now
+        logger.debug('Press started (GPIO LOW)')
+        return
+
+    # level == GPIO.HIGH: release edge
+    if press_start_ts is None:
+        # No recorded press start; ignore spurious release
+        return
+
+    held = now - press_start_ts
+    press_start_ts = None
+    logger.info('Press held for %.2fs', held)
+
+    if held < MIN_PRESS_DURATION_SECS:
+        logger.info('Ignoring short press (< %.2fs)', MIN_PRESS_DURATION_SECS)
+        return
+
+    # Passed duration check; trigger in background to avoid blocking callback
+    last_start_ts = now
+
+    def activate():
+        logger.info("Activating light-o-rama for %ss", POWER_ON_DURATION)
         GPIO.output(LIGHTORAMA_PIN, GPIO.LOW)
         time.sleep(POWER_ON_DURATION)
-        logger.info("Deactivating light-o-rama")
         GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
+        logger.info("Deactivated light-o-rama")
 
-        #last_end_ts = time.time()
+    threading.Thread(target=activate, daemon=True).start()
 
 def main(args):
     flags = parse_flags(args)
@@ -114,7 +126,8 @@ def main(args):
         GPIO.setup(DOORBELL_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
 
         GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
-        GPIO.add_event_detect(DOORBELL_PIN, GPIO.RISING, callback=my_callback, bouncetime = 20)
+        # Use BOTH edges to measure press duration; stronger debounce for mechanical switch
+        GPIO.add_event_detect(DOORBELL_PIN, GPIO.BOTH, callback=my_callback, bouncetime=200)
 
         while True:
             time.sleep(60)
