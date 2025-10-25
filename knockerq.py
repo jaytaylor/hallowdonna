@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
-"""bare_bones_fancy.py - Solves the problem nicely!"""
+"""knockerq.py - Doorbell trigger with qualify window to filter noise."""
 
 import argparse
 import logging
@@ -22,6 +22,13 @@ POWER_ON_DURATION = 50
 
 DOUBLE_TAP_RANGE_MIN_DURATION = 0.5
 DOUBLE_TAP_RANGE_MAX_DURATION = 10.0
+
+# Qualify window settings: sample the input for a short window and
+# require that the signal remains in the "active" state most of the time.
+# This helps reject short glitches and EMI.
+QUALIFY_WINDOW_SECS = 0.2            # 200 ms window
+QUALIFY_SAMPLE_PERIOD_SECS = 0.002   # sample every 2 ms
+QUALIFY_REQUIRED_RATIO = 0.80        # require >=80% samples active
 # </Config>
 
 # n.b. GPIO pinout diagram for RPi4 boards:
@@ -30,6 +37,7 @@ DOUBLE_TAP_RANGE_MAX_DURATION = 10.0
 LIGHTORAMA_PIN = 17
 
 DOORBELL_PIN = 26
+
 
 def parse_flags(args):
     """
@@ -54,51 +62,73 @@ def parse_flags(args):
 
     return flags
 
+
+def _qualified_active(pin, window_secs=QUALIFY_WINDOW_SECS, sample_period=QUALIFY_SAMPLE_PERIOD_SECS, required_ratio=QUALIFY_REQUIRED_RATIO):
+    """Return True if the GPIO input on `pin` stays in its current active level
+    for a sustained portion of the qualify window.
+
+    We infer the active level from the state observed immediately after the
+    triggering edge and then sample for `window_secs`, requiring that the
+    proportion of samples matching the active level is at least `required_ratio`.
+    """
+    # Infer active level from current state right after the event (for RISING, this is typically HIGH)
+    active_level = GPIO.input(pin)
+    end = time.monotonic() + window_secs
+
+    total = 0
+    active = 0
+
+    # Ensure at least one sample even if window is very small
+    while True:
+        if GPIO.input(pin) == active_level:
+            active += 1
+        total += 1
+
+        now = time.monotonic()
+        if now >= end:
+            break
+
+        # Sleep in small increments; this is cooperative and not real-time
+        time.sleep(sample_period)
+
+    ratio = float(active) / float(total if total else 1)
+    logger.debug('Qualify window: active=%s total=%s ratio=%.2f (need >= %.2f)', active, total, ratio, required_ratio)
+    return ratio >= required_ratio
+
+
 last_start_ts = 0
 #last_end_ts = 0
 last_press_ts = 0
 press_count = 0
 
+
 def my_callback(channel):
-    global last_start_ts, last_press_ts, press_count #, last_end_ts
-#    logger.info('my_callback invoked')
-#
+    global last_start_ts, last_press_ts, press_count  # , last_end_ts
+
+    # Enforce lockout window to prevent rapid retriggers
     if time.time() - last_start_ts < POWER_ON_DURATION + MIN_INTERVAL_SECS:
-        logger.info("It's too soon to run again, sorry charlie!")
+        logger.info("It's too soon to run again, ignoring event")
         last_press_ts = time.time()
         return
-#
-#    duration_since_last_press = time.time() - last_press_ts
-#    if press_count != 0 and duration_since_last_press > DOUBLE_TAP_RANGE_MAX_DURATION:
-#        logger.info('Resetting press coun to 0')
-#        press_count = 0
-#
-#    if duration_since_last_press < DOUBLE_TAP_RANGE_MIN_DURATION:
-#        logger.info('Ignoring faulty press (%ss is suspiciously soon since the last event) press_count=%s', duration_since_last_press, press_count)
-#        return
-#
-#    if duration_since_last_press >= DOUBLE_TAP_RANGE_MIN_DURATION:
-#        press_count += 1
-#        logger.info('Press detected press_count=%s', press_count)
-#        last_press_ts = time.time()
-#
-#    #if duration_since_last_press < DOUBLE_TAP_RANGE_MAX_DURATION:
-#    #    logger.info('Second press detected')
-#    #    return
-#    if press_count == 2:
-    if 1 == 1:
-        logger.info('Triggering because press_count=%s', press_count)
-        #press_count = 0
 
-        last_start_ts = time.time()
+    # Qualify the event: ensure sustained activity for the configured window
+    if not _qualified_active(DOORBELL_PIN):
+        logger.info('Ignoring transient event: did not meet qualify window (%.0f ms)', QUALIFY_WINDOW_SECS * 1000)
+        return
 
-        logger.info("Doorbell press detected, activating light-o-rama for the next %ss", POWER_ON_DURATION)
-        GPIO.output(LIGHTORAMA_PIN, GPIO.LOW)
-        time.sleep(POWER_ON_DURATION)
-        logger.info("Deactivating light-o-rama")
-        GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
+    # If we wanted double-tap, we'd maintain press_count here; keep single trigger logic
+    logger.info('Qualified event detected; triggering because press_count=%s', press_count)
 
-        #last_end_ts = time.time()
+    last_start_ts = time.time()
+
+    logger.info("Doorbell press detected, activating light-o-rama for the next %ss", POWER_ON_DURATION)
+    GPIO.output(LIGHTORAMA_PIN, GPIO.LOW)
+    time.sleep(POWER_ON_DURATION)
+    logger.info("Deactivating light-o-rama")
+    GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
+
+    #last_end_ts = time.time()
+
 
 def main(args):
     flags = parse_flags(args)
@@ -114,7 +144,7 @@ def main(args):
         GPIO.setup(DOORBELL_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
 
         GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
-        GPIO.add_event_detect(DOORBELL_PIN, GPIO.RISING, callback=my_callback, bouncetime = 20)
+        GPIO.add_event_detect(DOORBELL_PIN, GPIO.RISING, callback=my_callback, bouncetime=20)
 
         while True:
             time.sleep(60)
@@ -125,5 +155,7 @@ def main(args):
         GPIO.cleanup()
     return 0
 
+
 if __name__ == '__main__':
     sys.exit(main(sys.argv[1:]))
+

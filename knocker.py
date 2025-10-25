@@ -60,6 +60,7 @@ def parse_flags(args):
     return flags
 
 last_start_ts = 0.0
+last_end_ts = 0.0
 trigger_active = False
 
 # Burst state
@@ -97,17 +98,23 @@ def _start_activity_timer_locked() -> None:
 
 
 def start_trigger_thread():
-    global trigger_active, last_start_ts
+    global trigger_active, last_start_ts, last_end_ts
     def _worker():
         try:
             logger.info("Doorbell confirmed; activating light-o-rama for %ss", POWER_ON_DURATION)
             GPIO.output(LIGHTORAMA_PIN, GPIO.LOW)
             time.sleep(POWER_ON_DURATION)
         finally:
-            logger.info("Deactivating light-o-rama")
-            GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
-            with state_lock:
-                trigger_active = False
+            try:
+                logger.info("Deactivating light-o-rama")
+                GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
+            except BaseException:
+                logger.exception("Error deactivating relay; forcing state cleanup")
+            finally:
+                with state_lock:
+                    trigger_active = False
+                    # Mark end of active period for cooldown tracking
+                    last_end_ts = time.time()
 
     with state_lock:
         if trigger_active:
@@ -136,10 +143,10 @@ def on_burst_end():
         edge_count = 0
 
         now = time.time()
-        within_refractory = (now - last_start_ts) < (POWER_ON_DURATION + MIN_INTERVAL_SECS)
-        if within_refractory or trigger_active:
+        in_cooldown = (now - last_end_ts) < MIN_INTERVAL_SECS
+        if in_cooldown or trigger_active:
             logger.info(
-                "Burst ended (duration=%.2fs, edges=%d) but within refractory; ignoring",
+                "Burst ended (duration=%.2fs, edges=%d) but within cooldown/active; ignoring",
                 duration,
                 count,
             )
@@ -171,12 +178,20 @@ def on_edge(channel):
     now = time.time()
     with state_lock:
         # Enforce refractory period and ignore while active
-        within_refractory = (now - last_start_ts) < (POWER_ON_DURATION + MIN_INTERVAL_SECS)
-        if trigger_active or within_refractory:
+        if trigger_active:
+            if (now - last_refractory_log_ts) >= REFRACTORY_LOG_EVERY_SECS:
+                remaining = max(0.0, (last_start_ts + POWER_ON_DURATION) - now)
+                state = "active"
+                logger.info("Ignoring edges during %s; %.1fs remaining", state, remaining)
+                last_refractory_log_ts = now
+            return
+
+        in_cooldown = (now - last_end_ts) < MIN_INTERVAL_SECS
+        if in_cooldown:
             # Throttled info so you know why nothing else logs
             if (now - last_refractory_log_ts) >= REFRACTORY_LOG_EVERY_SECS:
-                remaining = max(0.0, POWER_ON_DURATION + MIN_INTERVAL_SECS - (now - last_start_ts))
-                state = "active" if trigger_active else "cooldown"
+                remaining = max(0.0, MIN_INTERVAL_SECS - (now - last_end_ts))
+                state = "cooldown"
                 logger.info("Ignoring edges during %s; %.1fs remaining", state, remaining)
                 last_refractory_log_ts = now
             return
@@ -212,9 +227,9 @@ def on_edge(channel):
                 last_edge_ts = 0.0
                 edge_count = 0
 
-                within_refractory = (now - last_start_ts) < (POWER_ON_DURATION + MIN_INTERVAL_SECS)
+                in_cooldown = (now - last_end_ts) < MIN_INTERVAL_SECS
 
-                should_trigger_now = (not trigger_active) and (not within_refractory)
+                should_trigger_now = (not trigger_active) and (not in_cooldown)
             else:
                 should_trigger_now = False
 
