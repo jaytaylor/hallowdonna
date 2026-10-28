@@ -1,129 +1,116 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
-"""bare_bones_fancy.py - Solves the problem nicely!"""
-
+#!/usr/bin/env python3
+"""Adaptive doorbell trigger: learn rest, then accept bounded press/release cycles."""
 import argparse
 import logging
-import sys
+import signal
 import time
 
-import RPi.GPIO as GPIO
+MIN_INTERVAL_SECS = 10
+POWER_ON_DURATION = 50
+LIGHTORAMA_PIN = 17
+DOORBELL_PIN = 26
+DEBOUNCE_SECS = 0.05
+LEARN_SECS = 10
+MIN_PRESS_SECS = 0.10
+MAX_PRESS_SECS = 5
+ADAPT_SECS = 30
 
-# Module-level logger.
-logging.basicConfig(format='%(asctime)s %(levelname)-8s %(message)s [%(filename)s:%(lineno)d]', datefmt='%Y-%m-%dT%H:%M:%S%z')
+logging.basicConfig(format='%(asctime)s %(levelname)-8s %(message)s',
+                    datefmt='%Y-%m-%dT%H:%M:%S%z')
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-# <Config>
-MIN_INTERVAL_SECS = 10
+class AdaptiveButton:
+    """Clock and input supplied by caller so filtering can be tested without GPIO."""
+    def __init__(self):
+        self.raw = None
+        self.raw_since = 0
+        self.stable = None
+        self.baseline = None
+        self.learning_since = None
+        self.excursion_since = None
 
-POWER_ON_DURATION = 50
+    def update(self, level, now):
+        if level != self.raw:
+            self.raw = level
+            self.raw_since = now
+            logger.debug('Raw input -> %s', 'HIGH' if level else 'LOW')
+        if now - self.raw_since < DEBOUNCE_SECS:
+            return False
+        if level != self.stable:
+            self.stable = level
+            logger.info('Debounced input -> %s', 'HIGH' if level else 'LOW')
+            if self.baseline is None:
+                self.learning_since = now
+            elif level != self.baseline:
+                self.excursion_since = now
+                logger.debug('Departure from rest; waiting for return')
+            elif self.excursion_since is not None:
+                duration = now - self.excursion_since
+                self.excursion_since = None
+                if MIN_PRESS_SECS <= duration <= MAX_PRESS_SECS:
+                    logger.info('Accepted press/release: %.2fs', duration)
+                    return True
+                logger.info('Ignored excursion: %.2fs (allowed %.2f–%.2fs)',
+                            duration, MIN_PRESS_SECS, MAX_PRESS_SECS)
+        if self.baseline is None:
+            if self.learning_since is not None and now - self.learning_since >= LEARN_SECS:
+                self.baseline = self.stable
+                logger.info('Learned resting state: %s', 'HIGH' if self.baseline else 'LOW')
+        elif self.excursion_since is not None and now - self.excursion_since >= ADAPT_SECS:
+            self.baseline = self.stable
+            self.excursion_since = None
+            logger.warning('Input held for %.0fs; adapted resting state to %s without triggering',
+                           ADAPT_SECS, 'HIGH' if self.baseline else 'LOW')
+        return False
 
-DOUBLE_TAP_RANGE_MIN_DURATION = 0.5
-DOUBLE_TAP_RANGE_MAX_DURATION = 10.0
-# </Config>
 
-# n.b. GPIO pinout diagram for RPi4 boards:
-#      https://www.tomshardware.com/reviews/raspberry-pi-gpio-pinout,6122.html
-
-LIGHTORAMA_PIN = 17
-
-DOORBELL_PIN = 26
-
-def parse_flags(args):
-    """
-    Parse command-line arguments.
-
-    :param args: List of command-line arguments to parse.
-
-    :return: object containing argparse result.
-    """
-    # n.b. Description is automatically pulled from module top docstring comment.
-    parser = argparse.ArgumentParser(description=__doc__, argument_default=False)
-    parser.add_argument('-q', '--quiet', help='Reduce log output to only display errors.', action='store_true')
-    parser.add_argument('-v', '--verbose', help='Activate verbose logging output for debugging.', action='store_true')
-    flags = parser.parse_args(args)
-
-    if flags.quiet and flags.verbose:
-        raise Exception('Invalid flag combination, select one of -q/--quiet, -v/--verbose')
-    elif flags.quiet:
-        logger.setLevel(logging.ERROR)
-    elif flags.verbose:
-        logger.setLevel(logging.DEBUG)
-
-    return flags
-
-last_start_ts = 0
-#last_end_ts = 0
-last_press_ts = 0
-press_count = 0
-
-def my_callback(channel):
-    global last_start_ts, last_press_ts, press_count #, last_end_ts
-#    logger.info('my_callback invoked')
-#
-    if time.time() - last_start_ts < POWER_ON_DURATION + MIN_INTERVAL_SECS:
-        logger.info("It's too soon to run again, sorry charlie!")
-        last_press_ts = time.time()
-        return
-#
-#    duration_since_last_press = time.time() - last_press_ts
-#    if press_count != 0 and duration_since_last_press > DOUBLE_TAP_RANGE_MAX_DURATION:
-#        logger.info('Resetting press coun to 0')
-#        press_count = 0
-#
-#    if duration_since_last_press < DOUBLE_TAP_RANGE_MIN_DURATION:
-#        logger.info('Ignoring faulty press (%ss is suspiciously soon since the last event) press_count=%s', duration_since_last_press, press_count)
-#        return
-#
-#    if duration_since_last_press >= DOUBLE_TAP_RANGE_MIN_DURATION:
-#        press_count += 1
-#        logger.info('Press detected press_count=%s', press_count)
-#        last_press_ts = time.time()
-#
-#    #if duration_since_last_press < DOUBLE_TAP_RANGE_MAX_DURATION:
-#    #    logger.info('Second press detected')
-#    #    return
-#    if press_count == 2:
-    if 1 == 1:
-        logger.info('Triggering because press_count=%s', press_count)
-        #press_count = 0
-
-        last_start_ts = time.time()
-
-        logger.info("Doorbell press detected, activating light-o-rama for the next %ss", POWER_ON_DURATION)
-        GPIO.output(LIGHTORAMA_PIN, GPIO.LOW)
-        time.sleep(POWER_ON_DURATION)
-        logger.info("Deactivating light-o-rama")
-        GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
-
-        #last_end_ts = time.time()
-
-def main(args):
-    flags = parse_flags(args)
-
-    logger.info('%s starting up', __name__)
-
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    flags = parser.add_mutually_exclusive_group()
+    flags.add_argument('-v', '--verbose', action='store_true')
+    flags.add_argument('-q', '--quiet', action='store_true')
+    args = parser.parse_args()
+    logger.setLevel(logging.DEBUG if args.verbose else logging.ERROR if args.quiet else logging.INFO)
+    import RPi.GPIO as GPIO
+    stopped = False
+    def stop(signum, frame):
+        nonlocal stopped
+        stopped = True
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    output_ready = False
     try:
         GPIO.setmode(GPIO.BCM)
-        #GPIO.setwarnings(False)
-
-        GPIO.setup(LIGHTORAMA_PIN, GPIO.OUT)
-
+        GPIO.setup(LIGHTORAMA_PIN, GPIO.OUT, initial=GPIO.HIGH)
+        output_ready = True
         GPIO.setup(DOORBELL_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
-
-        GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
-        GPIO.add_event_detect(DOORBELL_PIN, GPIO.RISING, callback=my_callback, bouncetime = 20)
-
-        while True:
-            time.sleep(60)
-    except BaseException:
-        logging.exception('Caught exception in main')
-        return 1
+        button = AdaptiveButton()
+        active_until = None
+        ready_at = 0
+        logger.info('Adaptive trigger starting; learning rest for %ss; press window %.2f–%ss',
+                    LEARN_SECS, MIN_PRESS_SECS, MAX_PRESS_SECS)
+        while not stopped:
+            now = time.monotonic()
+            if active_until is not None and now >= active_until:
+                GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
+                active_until = None
+                ready_at = now + MIN_INTERVAL_SECS
+                logger.info('Cycle complete; cooldown %ss', MIN_INTERVAL_SECS)
+            pressed = button.update(GPIO.input(DOORBELL_PIN), now)
+            if pressed:
+                if active_until is not None or now < ready_at:
+                    logger.info('Ignored completed press: cycle/cooldown active')
+                else:
+                    GPIO.output(LIGHTORAMA_PIN, GPIO.LOW)
+                    active_until = now + POWER_ON_DURATION
+                    logger.info('Triggering output for %ss', POWER_ON_DURATION)
+            time.sleep(0.01)
     finally:
+        if output_ready:
+            GPIO.output(LIGHTORAMA_PIN, GPIO.HIGH)
         GPIO.cleanup()
-    return 0
+        logger.info('Stopped; output returned to idle')
 
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1:]))
+    main()
